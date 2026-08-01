@@ -12,10 +12,16 @@ class Neo4jService {
     return this.driver.session();
   }
 
-  async resetGraph() {
+  // Tenant-scoped reset. Without a tenantId it would wipe every brand's graph,
+  // so a tenantId is required for the normal per-crawl reset.
+  async resetGraph(tenantId) {
     const session = this.getSession();
     try {
-      await session.run('MATCH (n) DETACH DELETE n');
+      if (tenantId === undefined || tenantId === null) {
+        await session.run('MATCH (n) DETACH DELETE n');
+      } else {
+        await session.run('MATCH (n) WHERE n.tenantId = $tenantId DETACH DELETE n', { tenantId });
+      }
     } finally {
       await session.close();
     }
@@ -104,6 +110,32 @@ class Neo4jService {
       const sections = row.get('sections').filter(Boolean);
       const links = row.get('links').filter(Boolean);
       return `Page: ${pageTitle}\nSections: ${sections.join(', ')}\nLinks: ${links.join(', ')}`;
+    } finally {
+      await session.close();
+    }
+  }
+
+  // Structured context (sections + outbound links) for a set of pages — used to
+  // enrich vector retrieval with graph structure during a hybrid query.
+  async getContextForUrls(urls) {
+    if (!urls.length) return [];
+    const session = this.getSession();
+    try {
+      const result = await session.run(
+        `MATCH (p:Page) WHERE p.url IN $urls
+         OPTIONAL MATCH (p)-[:HAS_SECTION]->(s:Section)
+         OPTIONAL MATCH (p)-[:LINKS_TO]->(l:Link)
+         RETURN p.url AS url, p.title AS title,
+                collect(DISTINCT s.title) AS sections,
+                collect(DISTINCT l.label) AS links`,
+        { urls }
+      );
+      return result.records.map((r) => ({
+        url: r.get('url'),
+        title: r.get('title') || '',
+        sections: r.get('sections').filter(Boolean),
+        links: r.get('links').filter(Boolean),
+      }));
     } finally {
       await session.close();
     }
